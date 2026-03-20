@@ -1,156 +1,252 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
 import logging
 import sys
 import time
+import argparse
+import traceback
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, WebDriverException, NoSuchElementException, StaleElementReferenceException
+from selenium.common.exceptions import (
+    TimeoutException,
+    NoSuchElementException,
+    StaleElementReferenceException,
+    WebDriverException,
+    ElementClickInterceptedException,
+)
 
-LOG_FILE = "dvsota_monitor.log"
+LOG_FILE = "texnoset_monitor.log"
 
+# Настраиваем логгер один раз с нужным уровнем и форматом
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s",
+    format="%(asctime)s | %(levelname)-7s | %(message)s  [%(name)s]",
     handlers=[
         logging.FileHandler(LOG_FILE, encoding="utf-8"),
         logging.StreamHandler(sys.stdout)
     ]
 )
 
-logger = logging.getLogger("DvsotaMonitor")
+logger = logging.getLogger("TexnosetMonitor")
+
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(description="Тесты texnoset.ru — корзина и сравнение")
+    parser.add_argument("--url", required=True, help="URL страницы товара")
+    parser.add_argument("--second-url", default=None, help="Вторая ссылка — только добавить в сравнение")
+    parser.add_argument("--no-add-to-cart", action="store_true", help="Не пытаться добавлять в корзину")
+    return parser.parse_args()
 
 
 def create_driver():
-    logger.info("Инициализация Safari")
     try:
         driver = webdriver.Safari()
-        driver.set_page_load_timeout(40)
+        driver.set_page_load_timeout(45)
+        driver.implicitly_wait(2.5)
         logger.info("Safari успешно запущен")
         return driver
-    except WebDriverException as e:
-        logger.critical(f"Ошибка запуска Safari: {e}")
+    except Exception as e:
+        logger.critical("Не удалось запустить Safari", exc_info=True)
+        sys.exit(1)
+
+
+def wait_for_element(driver, by, value, timeout=15, condition=EC.presence_of_element_located):
+    try:
+        return WebDriverWait(driver, timeout).until(condition((by, value)))
+    except TimeoutException:
+        logger.warning(f"Таймаут ожидания элемента {by} = {value!r} (timeout={timeout}с)")
+        raise
+    except Exception as e:
+        logger.exception(f"Неожиданная ошибка при ожидании элемента {by} = {value!r}")
         raise
 
 
-def check_product(driver, url):
-    logger.info(f"Открываем страницу: {url}")
+def is_product_available(driver):
+    try:
+        btn = wait_for_element(
+            driver,
+            By.CSS_SELECTOR,
+            "button.add-cart-counter__btn",
+            timeout=12,
+            condition=EC.element_to_be_clickable
+        )
+        label_text = btn.find_element(By.CSS_SELECTOR, ".add-cart-counter__btn-label").text.strip().lower()
+        if "в корзину" in label_text:
+            logger.info("Кнопка 'Добавить в корзину' активна → товар считается доступным")
+            return True
+    except TimeoutException:
+        logger.info("Кнопка добавления в корзину не найдена / не кликабельна")
+    except Exception as e:
+        logger.exception("Ошибка при проверке доступности товара")
 
     try:
-        driver.get(url)
+        page_text = driver.page_source.lower()
+        if "нет в наличии" in page_text or "предзаказ" in page_text:
+            logger.info("Обнаружен текст 'Нет в наличии' или 'Предзаказ'")
+            return False
+    except Exception as e:
+        logger.exception("Ошибка при поиске текста отсутствия товара в page_source")
 
-        wait = WebDriverWait(driver, 30)
+    logger.warning("Статус наличия товара не определён однозначно → считаем недоступным")
+    return False
 
-        wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
-        logger.info("Страница загружена")
 
-        time.sleep(4)
-
-        candidates = driver.find_elements(By.CSS_SELECTOR, "span[class*='to-cart'], .button_block span.btn-lg")
-
-        for elem in candidates:
-            try:
-                text = elem.text.strip()
-                html = elem.get_attribute("innerHTML") or ""
-                classes = elem.get_attribute("class") or ""
-
-                if not elem.is_displayed():
-                    continue
-
-                has_text = any(
-                    phrase in text.lower() or phrase in html.lower()
-                    for phrase in ["в корзину", "в корзину", "купить", "добавить в корзину"]
-                )
-
-                if has_text:
-                    if "in-cart" in classes.lower():
-                        logger.info("Найдена кнопка/ссылка 'В корзине' → товар доступен")
-                        return True
-
-                    if elem.is_enabled():
-                        logger.info("Найдена активная кнопка с текстом 'В корзину' → товар в наличии")
-                        logger.debug(f"Элемент: {elem.get_attribute('outerHTML')[:300]}...")
-                        return True
-                    else:
-                        logger.info("Кнопка 'В корзину' найдена, но отключена")
-                        return False
-
-            except (StaleElementReferenceException, Exception):
-                continue
-
-        selectors = [
-            "span.to-cart.btn-lg",
-            "span.btn-lg.to-cart",
-            ".button_block span.to-cart",
-            "span[data-item].to-cart",
-            ".button_block span.btn-default.transition_bg"
-        ]
-
-        for selector in selectors:
-            try:
-                btn = wait.until(
-                    EC.element_to_be_clickable((By.CSS_SELECTOR, selector))
-                )
-                text = (btn.text or "").lower()
-                if "в корзину" in text or "в корзину" in (btn.get_attribute("innerHTML") or "").lower():
-                    logger.info(f"Кнопка найдена по селектору {selector} и кликабельна → товар доступен")
-                    return True
-            except TimeoutException:
-                continue
-
+def get_cart_count(driver):
+    selectors = [
+        ".header__cart-count",
+        ".cart-count",
+        "[data-cart-count]",
+        ".header__control--cart span:not(.empty)",
+        ".cart-items-count",
+    ]
+    for sel in selectors:
         try:
-            in_cart = driver.find_element(By.CSS_SELECTOR, "a.in-cart.btn-lg:not([style*='display:none'])")
-            if in_cart.is_displayed():
-                logger.info("Найдена видимая ссылка 'В корзине' → товар доступен / уже в корзине")
+            el = driver.find_element(By.CSS_SELECTOR, sel)
+            text = el.text.strip()
+            num = ''.join(c for c in text if c.isdigit())
+            if num:
+                return int(num)
+        except:
+            continue
+    return 0
+
+
+def add_to_cart(driver):
+    try:
+        initial = get_cart_count(driver)
+        logger.info(f"Корзина до добавления: {initial} шт.")
+
+        btn = wait_for_element(
+            driver,
+            By.CSS_SELECTOR,
+            "button.add-cart-counter__btn",
+            condition=EC.element_to_be_clickable
+        )
+
+        driver.execute_script("arguments[0].scrollIntoView({block:'center', inline:'center'});", btn)
+        time.sleep(0.5)
+
+        btn.click()
+        logger.info("Выполнен клик по кнопке 'Добавить в корзину'")
+
+        time.sleep(1.2)
+
+        for attempt in range(1, 11):
+            current = get_cart_count(driver)
+            if current > initial:
+                logger.info(f"Успех! Корзина: {initial} → {current}")
                 return True
-        except NoSuchElementException:
-            pass
+            time.sleep(0.9)
 
-        absent_indicators = [
-            "//*[contains(translate(text(), 'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ', 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя'), 'нет в наличии')]",
-            "//*[contains(translate(text(), 'АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ', 'абвгдеёжзийклмнопрстуфхцчшщъыьэюя'), 'предзаказ')]",
-            "//*[contains(@class, 'out-of-stock') or contains(@class, 'not-available') or contains(text(), 'Нет') and contains(text(), 'наличии')]"
-        ]
-
-        for xp in absent_indicators:
-            try:
-                el = driver.find_element(By.XPATH, xp)
-                if el.is_displayed():
-                    logger.warning(f"Обнаружен признак отсутствия: {el.text.strip()[:120]}...")
-                    return False
-            except:
-                continue
-
-        logger.warning("Кнопка 'В корзину' / 'В корзине' не обнаружена → считаем товар недоступным")
+        logger.warning("Счётчик корзины не изменился за 10 секунд")
         return False
 
     except Exception as e:
-        logger.exception(f"Ошибка при проверке страницы: {e}")
+        logger.exception("Ошибка во время попытки добавить товар в корзину")
         return False
 
 
-if __name__ == "__main__":
-    product_url = "https://dvsota.ru/catalog/smartfony/smartfon_apple_iphone_16_128gb_black/"
+def add_to_compare(driver):
+    try:
+        compare_elem = wait_for_element(
+            driver,
+            By.CSS_SELECTOR,
+            "div[data-compare-trigger]",
+            timeout=10
+        )
 
-    logger.info("=== Запуск мониторинга DVSOTA ===")
+        classes = compare_elem.get_attribute("class") or ""
+        if "compare-added" in classes:
+            logger.info("Элемент уже имеет класс compare-added → уже в сравнении")
+            return True
+
+        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", compare_elem)
+        time.sleep(0.4)
+
+        compare_elem.click()
+        logger.info("Кликнули по блоку сравнения")
+
+        # ждём изменения класса
+        WebDriverWait(driver, 7).until(
+            lambda d: "compare-added" in d.find_element(By.CSS_SELECTOR, "div[data-compare-trigger]").get_attribute("class")
+        )
+        logger.info("Товар успешно добавлен в сравнение (появился класс compare-added)")
+        return True
+
+    except TimeoutException:
+        logger.warning("Не дождались появления класса compare-added после клика")
+    except Exception as e:
+        logger.exception("Ошибка при попытке добавить товар в сравнение")
+
+    return False
+
+
+def process_product(driver, url, add_cart=True):
+    logger.info(f"Начало обработки страницы: {url}")
+
+    try:
+        driver.get(url)
+        wait_for_element(driver, By.TAG_NAME, "body", timeout=25)
+        logger.info("Страница загружена")
+
+        time.sleep(1.4)
+
+        available = is_product_available(driver)
+
+        if available and add_cart:
+            success = add_to_cart(driver)
+            if not success:
+                logger.warning("Добавление в корзину не удалось")
+        else:
+            logger.info("Добавление в корзину пропущено")
+
+        # Сравнение делаем всегда
+        compare_success = add_to_compare(driver)
+        if not compare_success:
+            logger.warning("Добавление в сравнение не удалось")
+
+    except Exception as e:
+        logger.exception(f"Критическая ошибка при обработке товара {url}")
+
+
+def main():
+    args = parse_arguments()
+
+    logger.info("═" * 60)
+    logger.info("Запуск теста texnoset.ru")
+    logger.info(f"Первый товар : {args.url}")
+    if args.second_url:
+        logger.info(f"Второй товар (только сравнение): {args.second_url}")
+    logger.info(f"Добавлять в корзину: {not args.no_add_to_cart}")
+    logger.info("═" * 60)
 
     driver = None
     try:
         driver = create_driver()
-        available = check_product(driver, product_url)
 
-        if available:
-            logger.info("РЕЗУЛЬТАТ: ТОВАР ДОСТУПЕН")
-        else:
-            logger.info("РЕЗУЛЬТАТ: товар недоступен")
+        # Первый товар — полный сценарий
+        process_product(driver, args.url, add_cart=not args.no_add_to_cart)
 
+        # Второй товар — только сравнение
+        if args.second_url:
+            logger.info("\nПереход ко второму товару (только сравнение)")
+            process_product(driver, args.second_url, add_cart=False)
+
+    except Exception as e:
+        logger.critical("Глобальная ошибка в main()", exc_info=True)
     finally:
         if driver is not None:
-            logger.info("Закрытие Safari...")
             try:
                 driver.quit()
-                logger.info("Safari закрыт")
+                logger.info("Браузер закрыт")
             except Exception as e:
-                logger.warning(f"Ошибка закрытия браузера: {e}")
+                logger.warning("Ошибка при закрытии браузера", exc_info=True)
 
-    logger.info("=== Завершение работы ===")
+    logger.info("Скрипт завершён")
+
+
+if __name__ == "__main__":
+    main()
